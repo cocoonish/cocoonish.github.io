@@ -1,0 +1,152 @@
+// TTO · Sentez — Panel (alt panel). Üçlü takımın üçüncü dosyası; fiyat panelleri "TTO · Sentez — Brooks" ve
+// "TTO · Sentez — SMC".
+//
+// NE ÇİZER. Laguerre RSI (John F. Ehlers, "Time Warp – Without Space Travel", Şekil 9) MOMENTUM GÜCÜ olarak: alpha
+// 0,2 (γ = 1 − alpha = 0,8). ≥ 0,8 güçlü boğa momentumu, ≤ 0,2 güçlü ayı momentumu, arası nötr. Giriş/çıkış
+// sinyali değildir (kullanıcının kullanımı); fiyat panellerindeki kurulumlar güçlü bölgeye KARŞI işlem göstermez.
+// Zemin Brooks'un göreli rejimi (BANT koyu, ara açık). Alt şerit always-in, üst şerit üst zaman diliminin
+// always-in'i (Brooks 24: üst zaman diliminin yönü).
+//
+// ÖLÇÜLEN: güçlü bölgeye giriş barından sonraki yön, eşleştirilmiş tabandan ayrılmıyor (geliştirme evreni; sayfa).
+// BAR DİSİPLİNİ: kapanmamış barda işaret ve zemin basılmaz.
+//
+// © TTO Trading · kaynak: ttotrading.com/indikatorler/tto-sentez/
+//@version=6
+indicator("TTO · Sentez — Panel", shorttitle = "TTO Sentez P", overlay = false, precision = 2)
+
+g0 = "Laguerre RSI momentum"
+lagAlpha = input.float(0.2, "Alpha", minval = 0.05, maxval = 0.9, step = 0.05, group = g0, tooltip = "γ = 1 − alpha (yaygın uygulamaların dönüşümü). Momentum gücü: ≥ 0,8 güçlü boğa, ≤ 0,2 güçlü ayı.")
+lagUst   = input.float(0.8, "Güçlü boğa ≥", minval = 0.55, maxval = 0.95, step = 0.05, group = g0)
+lagAlt   = input.float(0.2, "Güçlü ayı ≤", minval = 0.05, maxval = 0.45, step = 0.05, group = g0)
+isaretGoster = input.bool(false, "Kesişme işaretleri (giriş sinyali değildir)", group = g0)
+g1 = "Görünüm"
+yalnizKapali = input.bool(true, "Yalnız kapanmış bar", group = g1)
+zeminGoster  = input.bool(true, "Rejim zemini", group = g1)
+seritGoster  = input.bool(true, "Always-in şeridi", group = g1)
+ustTf        = input.timeframe("", "Üst zaman dilimi (Brooks 24)", group = g1, tooltip = "Boş ya da grafikten küçük/eşitse otomatik: 15 dk ve altı → 1 saat, 1 saat → 4 saat, 4 saat → gün, gün → hafta, hafta → ay.")
+
+kapanmis = barstate.isconfirmed or not yalnizKapali
+cMurekkep = chart.fg_color
+cBoga = color.new(#3a7d44, 0)
+cAyi  = color.new(#b5532b, 0)
+cMavi = color.new(#2f5d8c, 0)
+cGri  = color.new(#8a8a8a, 0)
+
+// Laguerre RSI — fiyat panellerindeki satırların aynısı
+g = 1.0 - lagAlpha
+var float l0 = na
+var float l1 = na
+var float l2 = na
+var float l3 = na
+var float lrsi = 0.0
+if na(l0)
+    l0 := close
+    l1 := close
+    l2 := close
+    l3 := close
+p0 = l0
+p1 = l1
+p2 = l2
+l0 := (1 - g) * close + g * p0
+l1 := -g * l0 + p0 + g * p1
+l2 := -g * l1 + p1 + g * p2
+l3 := -g * l2 + p2 + g * l3
+cu = (l0 >= l1 ? l0 - l1 : 0.0) + (l1 >= l2 ? l1 - l2 : 0.0) + (l2 >= l3 ? l2 - l3 : 0.0)
+cd = (l0 < l1 ? l1 - l0 : 0.0) + (l1 < l2 ? l2 - l1 : 0.0) + (l2 < l3 ? l3 - l2 : 0.0)
+if cu + cd != 0
+    lrsi := cu / (cu + cd)
+hazir = bar_index >= 20
+guclu = not hazir ? 0 : lrsi >= lagUst ? 1 : lrsi <= lagAlt ? -1 : 0
+yukKes = ta.crossover(lrsi, lagAlt)
+asKes  = ta.crossunder(lrsi, lagUst)
+
+// Brooks göreli rejimi (rejim panosu: 70 bar · 280 tarihçe · 0,60)
+menzil = high - low
+govdeOran = menzil > 0 ? math.abs(close - open) / menzil : 0.0
+ema20 = ta.ema(close, 20)
+ortKes = math.min(high, high[1]) - math.max(low, low[1])
+rpOrt = menzil[1] > 0 ? (math.max(0, ortKes) / menzil[1]) >= 0.50 : false
+ortOran = math.sum(rpOrt ? 1 : 0, 70) / 70
+dojOran = math.sum(govdeOran <= 0.10 ? 1 : 0, 70) / 70
+kesti = (close > ema20 and close[1] <= ema20[1]) or (close < ema20 and close[1] >= ema20[1])
+kesSay = math.sum(kesti ? 1 : 0, 70)
+yH = ta.highest(high, 70)
+dL = ta.lowest(low, 70)
+netAr = yH - dL > 0 ? math.abs(close - close[69]) / (yH - dL) : 0.0
+var int bD = 0
+var int aD = 0
+bD := govdeOran >= 0.5 and close > open ? bD + 1 : 0
+aD := govdeOran >= 0.5 and close < open ? aD + 1 : 0
+azDizi = ta.highest(math.max(bD, aD), 70)
+bantSay = (ta.percentrank(ortOran, 280) / 100 >= 0.6 ? 1 : 0) + (ta.percentrank(dojOran, 280) / 100 >= 0.6 ? 1 : 0)
+     + (ta.percentrank(kesSay, 280) / 100 >= 0.6 ? 1 : 0) + (ta.percentrank(-netAr, 280) / 100 >= 0.6 ? 1 : 0)
+     + (ta.percentrank(-azDizi, 280) / 100 >= 0.6 ? 1 : 0)
+rejimHazir = bar_index >= 350
+
+// always-in — fiyat indikatörüyle ve sitedeki Brooks indikatörüyle aynı kural: iki ardışık GÖRELİ güçlü trend barı
+// (gövde ≥ menzilin yarısı, menzil ≥ önceki 20 barın ortalaması, kapanış uçtaki üçte birde) + ters kapanmayan takip
+// barı, ya da koruma salınımının kapanışla kırılması. Üst zaman diliminde de koştuğu için fonksiyon.
+f_ai() =>
+    float mz = high - low
+    float ort = ta.sma(mz, 20)
+    bool buyuk = not na(ort[1]) and mz > 0 and mz >= ort[1] and math.abs(close - open) >= 0.50 * mz
+    bool gb = buyuk and close > open and close - low >= 0.67 * mz
+    bool ga = buyuk and close < open and high - close >= 0.67 * mz
+    bool sl = bar_index >= 4 and low[2] < low[3] and low[2] < low[4] and low[2] <= low[1] and low[2] <= low
+    bool sh = bar_index >= 4 and high[2] > high[3] and high[2] > high[4] and high[2] >= high[1] and high[2] >= high
+    var float sonSL = na
+    var int sonSLb = -1
+    var float sonSH = na
+    var int sonSHb = -1
+    if sl
+        sonSL := low[2]
+        sonSLb := bar_index - 2
+    if sh
+        sonSH := high[2]
+        sonSHb := bar_index - 2
+    var int a = 0
+    var float kor = na
+    var int korBas = 0
+    if gb[1] and gb[2] and close >= open
+        a := 1
+        kor := math.min(low[1], low[2])
+        korBas := bar_index - 2
+    else if ga[1] and ga[2] and close <= open
+        a := -1
+        kor := math.max(high[1], high[2])
+        korBas := bar_index - 2
+    else if a == 1
+        if not na(sonSL) and sonSLb >= korBas and sonSL > kor and sonSL < close
+            kor := sonSL
+        if close < kor
+            a := -1
+            korBas := bar_index
+            kor := not na(sonSH) and sonSH > close ? sonSH : high
+    else if a == -1
+        if not na(sonSH) and sonSHb >= korBas and sonSH < kor and sonSH > close
+            kor := sonSH
+        if close > kor
+            a := 1
+            korBas := bar_index
+            kor := not na(sonSL) and sonSL < close ? sonSL : low
+    a
+ai = f_ai()
+// üst zaman dilimi grafiğinkinden büyük olmalı (240 sabiti gün grafiğinde ALT zaman dilimini istiyordu)
+int grafikSn = timeframe.in_seconds()
+string otoUst = grafikSn <= 900 ? "60" : grafikSn <= 3600 ? "240" : grafikSn <= 14400 ? "D" : grafikSn <= 86400 ? "W" : "M"
+string ustTfK = ustTf == "" or timeframe.in_seconds(ustTf) <= grafikSn ? otoUst : ustTf
+aiUst = request.security(syminfo.tickerid, ustTfK, f_ai()[1], lookahead = barmerge.lookahead_on)
+
+// çizim
+bgcolor(zeminGoster and kapanmis and rejimHazir ? (bantSay >= 4 ? color.new(cGri, 80) : bantSay >= 2 ? color.new(cGri, 92) : na) : na, title = "Rejim zemini")
+hline(0.8, "Güçlü boğa", color = color.new(cBoga, 40), linestyle = hline.style_dashed)
+hline(0.5, "Orta", color = color.new(cGri, 60), linestyle = hline.style_dotted)
+hline(0.2, "Güçlü ayı", color = color.new(cAyi, 40), linestyle = hline.style_dashed)
+plot(lrsi, "Laguerre RSI", color = guclu > 0 ? cBoga : guclu < 0 ? cAyi : cMurekkep, linewidth = 2)
+plotshape(isaretGoster and kapanmis and hazir and yukKes ? lagAlt : na, "0,2 yukarı kesişme", shape.triangleup, location.absolute, cBoga, size = size.tiny)
+plotshape(isaretGoster and kapanmis and hazir and asKes ? lagUst : na, "0,8 aşağı kesişme", shape.triangledown, location.absolute, cAyi, size = size.tiny)
+plot(seritGoster ? -0.06 : na, "Always-in", color = ai > 0 ? cMavi : ai < 0 ? cAyi : cGri, linewidth = 4, style = plot.style_linebr)
+plot(seritGoster ? 1.06 : na, "Üst zaman dilimi always-in", color = aiUst > 0 ? cMavi : aiUst < 0 ? cAyi : cGri, linewidth = 4, style = plot.style_linebr)
+
+alertcondition(barstate.isconfirmed and guclu == 1 and guclu[1] != 1, "Momentum güçlü boğa", "TTO Sentez: Laguerre RSI güçlü boğa bölgesine girdi")
+alertcondition(barstate.isconfirmed and guclu == -1 and guclu[1] != -1, "Momentum güçlü ayı", "TTO Sentez: Laguerre RSI güçlü ayı bölgesine girdi")
