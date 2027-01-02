@@ -1,0 +1,770 @@
+// TTO · Sentez — fiyat paneli. TTO Trading'in Al Brooks fiyat hareketi ve SMC
+// (Smart Money Concepts) derslerinden ve John F. Ehlers'in Laguerre RSI'ından
+// türetilmiştir; alt paneli "TTO · Sentez — Laguerre".
+//
+// FİKİR. İki okul aynı üç olayı iki dille anlatır: önceki ucun ötesine
+// taşıp geri dönen fiyat (Brooks: başarısız kırılım · SMC: likidite
+// süpürmesi), aceleyle bir yöne giden bacak (spike · displacement), trend
+// yönünde geri çekilmeden giriş (ikinci giriş H2/L2 · discount/premium).
+// Laguerre RSI zamanlamayı verir: dört örnekle kurulan hızlı bir RSI.
+//
+// İKİ KURULUM (ön kayıt, sonuçtan önce sabitlendi):
+//  K1 · Süpürme dönüşü. Altta adlandırılmış bir havuz süpürüldü (fitil
+//       ≥ 0,10 ATR öteye taştı, kapanış içeride) → en çok 2 bar içinde
+//       kalitesi ≥ 2 boğa dönüş barı → aynı aralıkta Laguerre RSI 0,2'yi
+//       yukarı kesti → barbwire yok. Emir: barın tepesi + 1 tick alış stop
+//       (bir bar geçerli); stop süpürme fitilinin 0,25 ATR ötesi (SMC 6.1).
+//  K2 · İkinci giriş. Always-in LONG ve H2 (Brooks indikatörünün kendi
+//       süzgeçleri: göreli rejim BANT değil, barbwire yok, yön süzgeci) →
+//       SMC yapısı yükselen ve fiyat dealing range'in discount yarısında →
+//       son 4 barda Laguerre RSI 0,2'yi yukarı kesti. Emir: Brooks standart
+//       paketi (barın tepesi + 1 tick, stop dibi − 1 tick).
+//  Ayı tarafı simetrik. Hedefler 1R, 2R ve karşı taraftaki en yakın
+//  alınmamış havuz (DOL). Ölçülen sonuç kutuda ve sayfada.
+//
+// EŞİKLER KAYNAKLARINDAN. Brooks grubundakiler Brooks dersinin sayısal
+// sabitler tablosundan (sitedeki "Brooks fiyat hareketi" indikatörüyle
+// aynı), SMC grubundakiler SMC dersinden ("TTO · Yapı" ile aynı), Laguerre
+// grubundakiler Ehlers'in makalesinden (γ 0,5; seviyeler 0,2 ve 0,8).
+// Kalibre edilmiş ya da optimize edilmiş parametre yok.
+//
+// BAR DİSİPLİNİ. Kapanmamış bar hakkında hiçbir şey söylenmez: her etiket,
+// kutu ve çizgi son KAPANMIŞ barda kurulur; alarmların hepsi
+// `barstate.isconfirmed` ister. Önceki gün ve haftanın uçları
+// `request.security(..., [high[1], low[1]], lookahead_on)` ile KAPANMIŞ
+// önceki dönemden gelir (sızıntısız deyim).
+//
+// PYTHON EŞİ. Aktarılacak Projeler/Sentez/sentez_referans.py; backtest
+// aynı dosyadan. Bilinen fark adıyla: önceki gün Pine'da borsanın günü,
+// Python'da UTC günüdür (FX'te TradingView günü New York 17:00'de keser).
+//
+// © TTO Trading · kaynak: ttotrading.com/indikatorler/tto-sentez/
+//@version=6
+indicator("TTO · Sentez — Fiyat", shorttitle = "TTO Sentez", overlay = true, max_lines_count = 300, max_labels_count = 300, max_boxes_count = 50)
+
+// ─────────────────────────────────────────────────────────────────────────
+//  Girdiler — varsayılanlar kaynaklarından
+// ─────────────────────────────────────────────────────────────────────────
+g0 = "Bar disiplini"
+yalnizKapali = input.bool(true, "Yalnız kapanmış bar", group = g0, tooltip = "Canlı barın yüksek/düşük/kapanışı FİNAL DEĞİLDİR. Açıkken betik kapanmamış bar hakkında hiçbir şey söylemez; kutu ve çizgiler son KAPANMIŞ barı gösterir. Yayımlanan backtest aynı konvansiyonla ölçüldü.")
+
+gB = "Brooks — dersin sabitler tablosu"
+trendGovde   = input.float(0.50, "Trend barı: gövde/menzil ≥", minval = 0.1, maxval = 0.9, step = 0.05, group = gB)
+gucluGovde   = input.float(0.75, "Güçlü trend barı: gövde/menzil ≥", minval = 0.5, maxval = 1.0, step = 0.05, group = gB, tooltip = "Always-in iki ardışık güçlü trend barıyla döner.")
+dojiGovde    = input.float(0.10, "Doji: gövde/menzil ≤", minval = 0.01, maxval = 0.3, step = 0.01, group = gB)
+maUzunluk    = input.int(20, "EMA uzunluğu", minval = 2, group = gB)
+yonPencere   = input.int(10, "Yön süzgeci penceresi", minval = 4, group = gB)
+yonEsik      = input.int(7, "Yön süzgeci eşiği", minval = 2, group = gB, tooltip = "Son 10 barın 7'si ortalamanın bir yanındaysa karşı yön işlemi aranmaz.")
+kapanisPenc  = input.int(8, "Kalite: kapanış penceresi", minval = 2, group = gB)
+ucPenc       = input.int(5, "Kalite: uç penceresi", minval = 2, group = gB)
+ortusmeEsik  = input.float(0.75, "Kalite: örtüşme eşiği", minval = 0.3, maxval = 0.95, step = 0.05, group = gB)
+asgariKalite = input.int(2, "Dönüş barı asgari kalitesi", minval = 1, maxval = 4, group = gB, tooltip = "Brooks indikatörünün varsayılanı 2. K1 bu eşiği sorar.")
+
+gR = "Brooks — rejim (göreli eşik)"
+pencere     = input.int(70, "Rejim penceresi (bar)", minval = 10, maxval = 300, group = gR, tooltip = "Dersin Şekil 30'undaki bant 70 bar.")
+tarihce     = input.int(280, "Göreli tarihçe (bar)", minval = 70, maxval = 2000, group = gR)
+goreliPay   = input.float(0.60, "Göreli pay", minval = 0.5, maxval = 0.95, step = 0.05, group = gR, tooltip = "Ölçü tarihçesinin %60'ından daha bantlıysa işaret yanar; beşte dört işaret BANT.")
+rpOrtusme   = input.float(0.50, "Rejim: bir bar örtüşüyor ≥", minval = 0.2, maxval = 0.9, step = 0.05, group = gR)
+bwOrtaPay   = input.float(0.50, "Barbwire: ortadaki barın payı >", minval = 0.2, maxval = 0.9, step = 0.05, group = gR)
+bwBar       = input.int(3, "Barbwire: bar", minval = 3, maxval = 6, group = gR)
+bwDoji      = input.int(1, "Barbwire: asgari doji", minval = 1, maxval = 3, group = gR)
+
+gS = "SMC — dersin sayıları"
+kSwing    = input.int(3, "Swing fraktalı k (2k+1 bar)", minval = 1, maxval = 10, group = gS, tooltip = "Sitedeki SMC indikatörüyle aynı: her yanda 3 bar.")
+esitAtr   = input.float(0.15, "Eşit tepe/dip toleransı (ATR ×)", minval = 0.02, maxval = 0.5, step = 0.01, group = gS)
+atrN      = input.int(14, "ATR uzunluğu", minval = 2, group = gS)
+asimAtr   = input.float(0.10, "Süpürme için asgari fitil aşımı (ATR ×)", minval = 0.0, maxval = 1.0, step = 0.01, group = gS)
+tamponAtr = input.float(0.25, "K1 stop tamponu (ATR ×)", minval = 0.0, maxval = 1.0, step = 0.05, group = gS, tooltip = "SMC 6.1: stop süpürme fitilinin ötesi + tampon (spread + 0,25–1,0 × ATR); alt uç.")
+
+gL = "Laguerre RSI — Ehlers"
+lagGamma  = input.float(0.5, "γ (sönüm)", minval = 0.1, maxval = 0.9, step = 0.05, group = gL, tooltip = "Ehlers, Time Warp, Şekil 9: gamma(.5).")
+lagAlt    = input.float(0.2, "Alt seviye", minval = 0.05, maxval = 0.45, step = 0.05, group = gL, tooltip = "Ehlers: 20% seviyesinin yukarı geri kesilmesinden sonra al.")
+lagUst    = input.float(0.8, "Üst seviye", minval = 0.55, maxval = 0.95, step = 0.05, group = gL, tooltip = "Ehlers: 80% seviyesinin aşağı geri kesilmesinden sonra sat.")
+lagIsinma = input.int(20, "Isınma (bar)", minval = 0, maxval = 200, group = gL)
+
+gK = "Kurulum pencereleri (ön kayıt)"
+k1Pencere   = input.int(2, "K1: dönüş barı süpürmeden en çok (bar)", minval = 0, maxval = 10, group = gK)
+k2LagPencere = input.int(3, "K2: Laguerre kesişmesi en çok (bar önce)", minval = 0, maxval = 10, group = gK)
+
+g4 = "Görünüm"
+kurulumGoster = input.bool(true, "Kurulum etiketleri (K1 · K2)", group = g4)
+seviyeGoster  = input.bool(true, "Son kurulumun seviyeleri (giriş · stop · 1R · 2R · DOL)", group = g4)
+havuzGoster   = input.bool(true, "Havuzlar (önceki gün/hafta, eşit tepe/dip) ve süpürme işareti", group = g4)
+yapiGoster    = input.bool(true, "Yapı olayları (BOS · CHoCH · MSS)", group = g4)
+aralikGoster  = input.bool(false, "Dealing range EQ çizgisi", group = g4)
+sayimGoster   = input.bool(true, "H2 / L2 etiketleri", group = g4)
+aiGoster      = input.bool(true, "Always-in dönüş üçgeni", group = g4)
+kutuKip       = input.string("Tam", "Durum kutusu", options = ["Tam", "Özet", "Kapalı"], group = g4)
+kutuYeri      = input.string("Sağ üst", "Kutunun yeri", options = ["Sağ üst", "Sağ alt", "Sol üst", "Sol alt"], group = g4)
+olaySon       = input.int(2, "Gösterilen yapı olayı (son N)", minval = 1, maxval = 20, group = g4)
+
+// ─────────────────────────────────────────────────────────────────────────
+//  Bar disiplini, tema ve yazım
+// ─────────────────────────────────────────────────────────────────────────
+kapanmis  = barstate.isconfirmed or not yalnizKapali
+cizimBari = bar_index >= last_bar_index - 1 and kapanmis
+havuzAktif = not (timeframe.isweekly or timeframe.ismonthly)
+yeniGun    = timeframe.change("D")
+yeniHafta  = timeframe.change("W")
+
+f_sayi(float v, string bicim) => str.replace_all(str.replace_all(str.tostring(v, bicim), ".", ","), "-", "−")
+
+cMurekkep = chart.fg_color
+cZemin    = chart.bg_color
+cClaret   = color.new(#8c2f39, 0)
+cMavi     = color.new(#2f5d8c, 0)
+cYesil    = color.new(#3a7d44, 0)
+cAltin    = color.new(#b8860b, 0)
+cGri      = color.new(#8a8a8a, 0)
+
+// ─────────────────────────────────────────────────────────────────────────
+//  Ölçüler
+// ─────────────────────────────────────────────────────────────────────────
+atr       = ta.atr(atrN)
+menzil    = high - low
+govde     = math.abs(close - open)
+govdeOran = menzil > 0 ? govde / menzil : 0.0
+ortaNokta = (high + low) / 2
+altKuyruk = math.min(open, close) - low
+ustKuyruk = high - math.max(open, close)
+doji      = govdeOran <= dojiGovde
+gucluBoga = govdeOran >= gucluGovde and close > open
+gucluAyi  = govdeOran >= gucluGovde and close < open
+tick      = syminfo.mintick
+
+[pdh, pdl] = request.security(syminfo.tickerid, "D", [high[1], low[1]], lookahead = barmerge.lookahead_on)
+[pwh, pwl] = request.security(syminfo.tickerid, "W", [high[1], low[1]], lookahead = barmerge.lookahead_on)
+
+// ─────────────────────────────────────────────────────────────────────────
+//  Laguerre RSI — Ehlers, "Time Warp – Without Space Travel", Şekil 9
+//  L0…L3 ilk kapanışla başlar (EasyLanguage sıfırla başlatır; sıfır başlangıç
+//  ilk barlarda fiyatın yarısını taşıyan geçici bir rejim üretir). CU + CD = 0
+//  ise RSI önceki değerini korur (kodun davranışı).
+// ─────────────────────────────────────────────────────────────────────────
+var float lag0 = na
+var float lag1 = na
+var float lag2 = na
+var float lag3 = na
+var float lrsi = 0.0
+if na(lag0)
+    lag0 := close
+    lag1 := close
+    lag2 := close
+    lag3 := close
+l0o = lag0
+l1o = lag1
+l2o = lag2
+lag0 := (1 - lagGamma) * close + lagGamma * l0o
+lag1 := -lagGamma * lag0 + l0o + lagGamma * l1o
+lag2 := -lagGamma * lag1 + l1o + lagGamma * l2o
+lag3 := -lagGamma * lag2 + l2o + lagGamma * lag3
+cu = (lag0 >= lag1 ? lag0 - lag1 : 0.0) + (lag1 >= lag2 ? lag1 - lag2 : 0.0) + (lag2 >= lag3 ? lag2 - lag3 : 0.0)
+cd = (lag0 < lag1 ? lag1 - lag0 : 0.0) + (lag1 < lag2 ? lag2 - lag1 : 0.0) + (lag2 < lag3 ? lag3 - lag2 : 0.0)
+if cu + cd != 0
+    lrsi := cu / (cu + cd)
+// Pine v6'da `and` tembeldir: durum taşıyan ta.* çağrısı koşulun içine yazılırsa
+// bazı barlarda hiç çağrılmaz ve geçmişi bozulur. Hepsi koşulsuz hesaplanır.
+lagHazir   = bar_index >= lagIsinma
+lagYukHam  = ta.crossover(lrsi, lagAlt)
+lagAsHam   = ta.crossunder(lrsi, lagUst)
+lagYukari  = lagHazir and lagYukHam
+lagAsagi   = lagHazir and lagAsHam
+var int lagYukariBar = -1000
+var int lagAsagiBar  = -1000
+if lagYukari
+    lagYukariBar := bar_index
+if lagAsagi
+    lagAsagiBar := bar_index
+
+// ─────────────────────────────────────────────────────────────────────────
+//  Brooks — always-in, EMA, yön süzgeci, dönüş barı ve kalite, bar sayımı
+//  (sitedeki "Brooks fiyat hareketi" Pine'ının aynı bölümleri)
+// ─────────────────────────────────────────────────────────────────────────
+ikiBoga   = gucluBoga and gucluBoga[1]
+ikiAyi    = gucluAyi and gucluAyi[1]
+flipLong  = ikiBoga[1] and close >= open
+flipShort = ikiAyi[1] and close <= open
+var int ai = 0
+if flipLong
+    ai := 1
+else if flipShort
+    ai := -1
+aiLong  = ai == 1
+aiShort = ai == -1
+aiDondu = ai != ai[1] and not na(ai[1])
+
+ema       = ta.ema(close, maUzunluk)
+ustteSayi = math.sum(close > ema ? 1 : 0, yonPencere)
+alttaSayi = math.sum(close < ema ? 1 : 0, yonPencere)
+yalnizAl  = ustteSayi >= yonEsik
+yalnizSat = alttaSayi >= yonEsik
+
+bogaDonus  = close > open or close > ortaNokta
+ayiDonus   = close < open or close < ortaNokta
+ortKesisim = math.min(high, high[1]) - math.max(low, low[1])
+ortusme    = menzil[1] > 0 ? math.max(0, ortKesisim) / menzil[1] : 0.0
+n1Boga = open <= close[1] and close > open and close > close[1]
+n1Ayi  = open >= close[1] and close < open and close < close[1]
+n2Boga = menzil > 0 and altKuyruk >= menzil / 3 and altKuyruk <= menzil / 2 and ustKuyruk <= menzil * 0.15
+n2Ayi  = menzil > 0 and ustKuyruk >= menzil / 3 and ustKuyruk <= menzil / 2 and altKuyruk <= menzil * 0.15
+n3     = ortusme <= ortusmeEsik
+enYukKap = ta.highest(close[1], kapanisPenc)
+enYukUc  = ta.highest(high[1], ucPenc)
+enDusKap = ta.lowest(close[1], kapanisPenc)
+enDusUc  = ta.lowest(low[1], ucPenc)
+n5Boga = close > enYukKap and high > enYukUc
+n5Ayi  = close < enDusKap and low < enDusUc
+kaliteBoga = (n1Boga ? 1 : 0) + (n2Boga ? 1 : 0) + (n3 ? 1 : 0) + (n5Boga ? 1 : 0)
+kaliteAyi  = (n1Ayi ? 1 : 0) + (n2Ayi ? 1 : 0) + (n3 ? 1 : 0) + (n5Ayi ? 1 : 0)
+
+var int  hSayac = 0
+var int  lSayac = 0
+var float gcZirve = na
+var float gcDip   = na
+var bool bekleH = false
+var bool bekleL = false
+string hEtiket = na
+string lEtiket = na
+if aiDondu
+    hSayac := 0
+    lSayac := 0
+    gcZirve := na
+    gcDip := na
+    bekleH := false
+    bekleL := false
+if aiLong
+    if na(gcZirve) or high > gcZirve
+        gcZirve := high
+        hSayac := 0
+        bekleH := false
+    else if high > high[1]
+        if not bekleH
+            hSayac := hSayac + 1
+            bekleH := true
+            hEtiket := "H" + str.tostring(math.min(hSayac, 4))
+    else
+        bekleH := false
+if aiShort
+    if na(gcDip) or low < gcDip
+        gcDip := low
+        lSayac := 0
+        bekleL := false
+    else if low < low[1]
+        if not bekleL
+            lSayac := lSayac + 1
+            bekleL := true
+            lEtiket := "L" + str.tostring(math.min(lSayac, 4))
+    else
+        bekleL := false
+
+// ─────────────────────────────────────────────────────────────────────────
+//  Brooks — rejim (göreli eşik) ve barbwire ("Brooks · Rejim Panosu"nun aynı
+//  ölçüleri). K2 rejim BANT iken alınmaz; barbwire'da hiçbir kurulum yok.
+// ─────────────────────────────────────────────────────────────────────────
+kesisimRP   = math.min(high, high[1]) - math.max(low, low[1])
+ortusmeBar  = menzil[1] > 0 ? (math.max(0, kesisimRP) / menzil[1]) >= rpOrtusme : false
+ortusmeOran = math.sum(ortusmeBar ? 1 : 0, pencere) / pencere
+dojiOran    = math.sum(doji ? 1 : 0, pencere) / pencere
+kesti       = (close > ema and close[1] <= ema[1]) or (close < ema and close[1] >= ema[1])
+kesisme     = math.sum(kesti ? 1 : 0, pencere)
+enYuksek    = ta.highest(high, pencere)
+enDusuk     = ta.lowest(low, pencere)
+netAralik   = enYuksek - enDusuk > 0 ? math.abs(close - close[pencere - 1]) / (enYuksek - enDusuk) : 0.0
+trendBariRP = govdeOran >= 0.50
+var int bogaDizi = 0
+var int ayiDizi  = 0
+bogaDizi := trendBariRP and close > open ? bogaDizi + 1 : 0
+ayiDizi  := trendBariRP and close < open ? ayiDizi + 1 : 0
+azamiDizi = ta.highest(math.max(bogaDizi, ayiDizi), pencere)
+siraOrtusme = ta.percentrank(ortusmeOran, tarihce) / 100
+siraDoji    = ta.percentrank(dojiOran, tarihce) / 100
+siraKesisme = ta.percentrank(kesisme, tarihce) / 100
+siraNet     = ta.percentrank(-netAralik, tarihce) / 100
+siraDizi    = ta.percentrank(-azamiDizi, tarihce) / 100
+rejimHazir  = not na(siraOrtusme) and not na(siraDoji) and not na(siraKesisme) and not na(siraNet) and not na(siraDizi) and not na(ema) and not na(ema[pencere - 1])
+bantSay = (siraOrtusme >= goreliPay ? 1 : 0) + (siraDoji >= goreliPay ? 1 : 0) + (siraKesisme >= goreliPay ? 1 : 0) + (siraNet >= goreliPay ? 1 : 0) + (siraDizi >= goreliPay ? 1 : 0)
+rejim = not rejimHazir ? "—" : bantSay >= 4 ? "BANT" : bantSay <= 1 ? "trend" : "ara"
+
+bwOrtaMenzil = high[1] - low[1]
+bwKesOnce    = math.min(high[1], high[2]) - math.max(low[1], low[2])
+bwKesSonra   = math.min(high[1], high) - math.max(low[1], low)
+bwOrtusme    = bwOrtaMenzil > 0 and math.max(0.0, bwKesOnce) / bwOrtaMenzil > bwOrtaPay and math.max(0.0, bwKesSonra) / bwOrtaMenzil > bwOrtaPay
+bwDojiSay    = math.sum(doji ? 1 : 0, bwBar)
+barbwire     = bwOrtusme and bwDojiSay >= bwDoji
+
+// ─────────────────────────────────────────────────────────────────────────
+//  SMC — onaylı swing'ler, havuzlar, süpürmeler ("TTO · Yapı"nın aynı bölümü)
+// ─────────────────────────────────────────────────────────────────────────
+var swF = array.new<float>()
+var swB = array.new<int>()
+var swT = array.new<int>()
+var swO = array.new<int>()
+ph = ta.pivothigh(high, kSwing, kSwing)
+pl = ta.pivotlow(low, kSwing, kSwing)
+
+var hvF = array.new<float>()
+var hvY = array.new<int>()
+var hvB = array.new<int>()
+var hvD = array.new<int>()
+var hvT = array.new<string>()
+
+f_havuzEkle(string ad, float sev, int yon) =>
+    array.push(hvT, ad)
+    array.push(hvF, sev)
+    array.push(hvY, yon)
+    array.push(hvB, bar_index)
+    array.push(hvD, 0)
+    if array.size(hvF) > 200
+        array.shift(hvT)
+        array.shift(hvF)
+        array.shift(hvY)
+        array.shift(hvB)
+        array.shift(hvD)
+
+f_swingEkle(float fiyat, int barNo, int tur) =>
+    n = array.size(swF)
+    eklendi = false
+    if n > 0 and array.get(swT, n - 1) == tur
+        son = array.get(swF, n - 1)
+        if (tur > 0 and fiyat > son) or (tur < 0 and fiyat < son)
+            array.set(swF, n - 1, fiyat)
+            array.set(swB, n - 1, barNo)
+            array.set(swO, n - 1, bar_index)
+            eklendi := true
+    else
+        array.push(swF, fiyat)
+        array.push(swB, barNo)
+        array.push(swT, tur)
+        array.push(swO, bar_index)
+        eklendi := true
+        if array.size(swF) > 80
+            array.shift(swF)
+            array.shift(swB)
+            array.shift(swT)
+            array.shift(swO)
+    if eklendi
+        f_havuzEkle(tur > 0 ? "SWH" : "SWL", fiyat, tur)
+        m = array.size(swF)
+        if atr > 0 and m >= 2
+            for j = math.max(0, m - 6) to m - 2
+                if array.get(swT, j) == tur and math.abs(array.get(swF, j) - fiyat) <= esitAtr * atr
+                    sev = tur > 0 ? math.max(array.get(swF, j), fiyat) : math.min(array.get(swF, j), fiyat)
+                    f_havuzEkle(tur > 0 ? "EQH" : "EQL", sev, tur)
+                    break
+    eklendi
+
+if kapanmis and not na(ph)
+    f_swingEkle(ph, bar_index - kSwing, 1)
+if kapanmis and not na(pl)
+    f_swingEkle(pl, bar_index - kSwing, -1)
+
+f_sonSwing(int tur) =>
+    n = array.size(swF)
+    idx = -1
+    if n > 0
+        for j = n - 1 to 0
+            if array.get(swT, j) == tur
+                idx := j
+                break
+    idx
+
+var int swBarUst = -1000
+var int swBarAlt = -1000
+var string swAdUst = ""
+var string swAdAlt = ""
+sweepUst = false
+sweepAlt = false
+
+f_akibet(float sev, int yon) =>
+    r = 0
+    if yon > 0 and high > sev
+        if close > sev
+            r := 2
+        else if high - sev >= asimAtr * atr
+            r := 1
+    if yon < 0 and low < sev
+        if close < sev
+            r := 2
+        else if sev - low >= asimAtr * atr
+            r := 1
+    r
+
+var htfD = array.from(0, 0, 0, 0)
+if yeniGun
+    array.set(htfD, 0, 0)
+    array.set(htfD, 1, 0)
+if yeniHafta
+    array.set(htfD, 2, 0)
+    array.set(htfD, 3, 0)
+htfSev = array.from(pdh, pdl, pwh, pwl)
+htfYon = array.from(1, -1, 1, -1)
+htfAd  = array.from("PDH", "PDL", "PWH", "PWL")
+
+if kapanmis and atr > 0
+    if havuzAktif
+        for j = 0 to 3
+            sev = array.get(htfSev, j)
+            if array.get(htfD, j) == 0 and not na(sev)
+                yon = array.get(htfYon, j)
+                r = f_akibet(sev, yon)
+                if r > 0
+                    array.set(htfD, j, r)
+                    if r == 1
+                        if yon > 0
+                            swBarUst := bar_index
+                            swAdUst := array.get(htfAd, j)
+                            sweepUst := true
+                        else
+                            swBarAlt := bar_index
+                            swAdAlt := array.get(htfAd, j)
+                            sweepAlt := true
+    n = array.size(hvF)
+    if n > 0
+        for j = 0 to n - 1
+            if array.get(hvD, j) == 0 and array.get(hvB, j) < bar_index
+                yon = array.get(hvY, j)
+                r = f_akibet(array.get(hvF, j), yon)
+                if r > 0
+                    array.set(hvD, j, r)
+                    if r == 1
+                        if yon > 0
+                            swBarUst := bar_index
+                            swAdUst := array.get(hvT, j)
+                            sweepUst := true
+                        else
+                            swBarAlt := bar_index
+                            swAdAlt := array.get(hvT, j)
+                            sweepAlt := true
+
+// Karşı taraftaki en yakın alınmamış havuz (SMC "draw on liquidity"): bu
+// barda doğan defter havuzu sorulmaz (replikasyon: havuzun barı < i).
+f_dol(int yon) =>
+    float en = na
+    if havuzAktif
+        for j = 0 to 3
+            sev = array.get(htfSev, j)
+            if array.get(htfD, j) == 0 and not na(sev) and array.get(htfYon, j) == yon
+                if (yon > 0 and sev > close) or (yon < 0 and sev < close)
+                    en := na(en) ? sev : (yon > 0 ? math.min(en, sev) : math.max(en, sev))
+    n = array.size(hvF)
+    if n > 0
+        for j = 0 to n - 1
+            if array.get(hvD, j) == 0 and array.get(hvB, j) < bar_index and array.get(hvY, j) == yon
+                sev = array.get(hvF, j)
+                if (yon > 0 and sev > close) or (yon < 0 and sev < close)
+                    en := na(en) ? sev : (yon > 0 ? math.min(en, sev) : math.max(en, sev))
+    en
+
+// ─────────────────────────────────────────────────────────────────────────
+//  SMC — yapı (BOS · CHoCH · MSS) ve dealing range ("TTO · Yapı"nın aynısı;
+//  order block defteri bu indikatörde yok)
+// ─────────────────────────────────────────────────────────────────────────
+ortMenzil = ta.sma(menzil, 10)            // SMC 4.1: son 10 barın ortalama menzili
+disp      = menzil > 0 and ortMenzil[1] > 0 and govdeOran >= 0.60 and menzil >= 1.5 * ortMenzil[1]
+dispBoga  = disp and close > open
+dispAyi   = disp and close < open
+sweepPencere = 10
+
+var int trend = 0
+var float pHf = na
+var int pHb = -1
+var bool pHonay = false
+var float pLf = na
+var int pLb = -1
+var bool pLonay = false
+var float arL = na
+var float arH = na
+var int bacakBas = -1
+var string sonOlay = ""
+var int sonOlayYon = 0
+var int sonOlayBar = -1000
+var olayL = array.new<line>()
+var olayE = array.new<label>()
+
+f_olay(string tur, int yon, float sev, int kirilanBar) =>
+    bas = kirilanBar
+    tersIdx = f_sonSwing(-yon)
+    if tersIdx >= 0 and array.get(swB, tersIdx) > bas
+        bas := array.get(swB, tersIdx)
+    dispVar = false
+    for j = 0 to math.min(bar_index - bas, sweepPencere)
+        d = yon > 0 ? dispBoga[j] : dispAyi[j]
+        if d
+            dispVar := true
+            break
+    sb = yon > 0 ? swBarAlt : swBarUst
+    sweepOnce = sb >= bar_index - sweepPencere and sb < bar_index
+    t = tur
+    if tur == "CHoCH" and dispVar and sweepOnce
+        t := "MSS"
+    if yapiGoster and kapanmis
+        array.push(olayL, line.new(math.max(kirilanBar, bar_index - 9000), sev, bar_index, sev, color = t == "BOS" ? cMurekkep : t == "MSS" ? cClaret : cAltin, style = t == "BOS" ? line.style_solid : line.style_dashed, width = t == "MSS" ? 2 : 1))
+        array.push(olayE, label.new(bar_index, sev, t, style = yon > 0 ? label.style_label_down : label.style_label_up, color = color.new(t == "MSS" ? cClaret : cMurekkep, 20), textcolor = t == "MSS" ? color.white : cZemin, size = size.tiny))
+        if array.size(olayL) > olaySon
+            line.delete(array.shift(olayL))
+            label.delete(array.shift(olayE))
+    t
+
+if kapanmis
+    n = array.size(swF)
+    if trend == 0 and n >= 3
+        t1 = array.get(swT, n - 2)
+        t2 = array.get(swT, n - 1)
+        if t1 < 0 and t2 > 0
+            trend := 1
+            pHf := array.get(swF, n - 1)
+            pHb := array.get(swB, n - 1)
+            pHonay := true
+            pLf := array.get(swF, n - 2)
+            pLb := array.get(swB, n - 2)
+            pLonay := true
+        else if t1 > 0 and t2 < 0
+            trend := -1
+            pHf := array.get(swF, n - 2)
+            pHb := array.get(swB, n - 2)
+            pHonay := true
+            pLf := array.get(swF, n - 1)
+            pLb := array.get(swB, n - 1)
+            pLonay := true
+        if trend != 0
+            arL := pLf
+            arH := pHf
+            bacakBas := math.min(pLb, pHb)
+    else if trend != 0 and not na(pHf) and not na(pLf)
+        if trend > 0
+            if pHonay and close > pHf
+                sonOlay := f_olay("BOS", 1, pHf, pHb)
+                sonOlayYon := 1
+                sonOlayBar := bar_index
+                li = f_sonSwing(-1)
+                if li >= 0 and array.get(swB, li) > pHb
+                    pLf := array.get(swF, li)
+                    pLb := array.get(swB, li)
+                    pLonay := true
+                arL := pLf
+                bacakBas := pLb
+                pHf := high
+                pHb := bar_index
+                pHonay := false
+            else if close < pLf
+                sonOlay := f_olay("CHoCH", -1, pLf, pLb)
+                sonOlayYon := -1
+                sonOlayBar := bar_index
+                trend := -1
+                hi = f_sonSwing(1)
+                if hi >= 0 and array.get(swB, hi) > pLb
+                    pHf := array.get(swF, hi)
+                    pHb := array.get(swB, hi)
+                    pHonay := true
+                pLf := low
+                pLb := bar_index
+                pLonay := false
+                arH := pHf
+                arL := low
+                bacakBas := pHb
+        else
+            if pLonay and close < pLf
+                sonOlay := f_olay("BOS", -1, pLf, pLb)
+                sonOlayYon := -1
+                sonOlayBar := bar_index
+                hi = f_sonSwing(1)
+                if hi >= 0 and array.get(swB, hi) > pLb
+                    pHf := array.get(swF, hi)
+                    pHb := array.get(swB, hi)
+                    pHonay := true
+                arH := pHf
+                bacakBas := pHb
+                pLf := low
+                pLb := bar_index
+                pLonay := false
+            else if close > pHf
+                sonOlay := f_olay("CHoCH", 1, pHf, pHb)
+                sonOlayYon := 1
+                sonOlayBar := bar_index
+                trend := 1
+                li = f_sonSwing(-1)
+                if li >= 0 and array.get(swB, li) > pHb
+                    pLf := array.get(swF, li)
+                    pLb := array.get(swB, li)
+                    pLonay := true
+                pHf := high
+                pHb := bar_index
+                pHonay := false
+                arL := pLf
+                arH := high
+                bacakBas := pLb
+        if trend > 0
+            if not pHonay
+                if high > pHf
+                    pHf := high
+                    pHb := bar_index
+                hi = f_sonSwing(1)
+                if hi >= 0 and array.get(swO, hi) == bar_index and array.get(swB, hi) >= bacakBas
+                    pHf := array.get(swF, hi)
+                    pHb := array.get(swB, hi)
+                    pHonay := true
+            li = f_sonSwing(-1)
+            if li >= 0 and array.get(swO, li) == bar_index and array.get(swB, li) > pLb and array.get(swF, li) > pLf and array.get(swB, li) >= bacakBas
+                pLf := array.get(swF, li)
+                pLb := array.get(swB, li)
+                pLonay := true
+                arL := pLf
+            arH := math.max(nz(arH, high), pHf)
+        else
+            if not pLonay
+                if low < pLf
+                    pLf := low
+                    pLb := bar_index
+                li = f_sonSwing(-1)
+                if li >= 0 and array.get(swO, li) == bar_index and array.get(swB, li) >= bacakBas
+                    pLf := array.get(swF, li)
+                    pLb := array.get(swB, li)
+                    pLonay := true
+            hi = f_sonSwing(1)
+            if hi >= 0 and array.get(swO, hi) == bar_index and array.get(swB, hi) > pHb and array.get(swF, hi) < pHf and array.get(swB, hi) >= bacakBas
+                pHf := array.get(swF, hi)
+                pHb := array.get(swB, hi)
+                pHonay := true
+                arH := pHf
+            arL := math.min(nz(arL, low), pLf)
+
+aralikVar = not na(arL) and not na(arH) and arH > arL
+konum = aralikVar ? 100.0 * (close - arL) / (arH - arL) : na
+eq    = aralikVar ? (arL + arH) / 2 : na
+
+// ─────────────────────────────────────────────────────────────────────────
+//  KURULUMLAR — ön kayıt (K1 önce gelir; aynı barda iki yön olursa boğa)
+// ─────────────────────────────────────────────────────────────────────────
+// K1 · süpürme dönüşü. Süpürme barı: o yönün SON süpürmesi (replikasyon da
+// i'den geriye en yakın süpürmeyi alır). Stop: [süpürme, i] aralığının ucu
+// ± tampon × ATR.
+f_uc(int bas, bool alt) =>
+    float u = alt ? low : high
+    for j = 0 to math.max(0, bar_index - bas)
+        u := alt ? math.min(u, low[j]) : math.max(u, high[j])
+    u
+
+k1Boga = kapanmis and not barbwire and swBarAlt >= bar_index - k1Pencere and bogaDonus and kaliteBoga >= asgariKalite and lagYukariBar >= swBarAlt and atr > 0
+k1Ayi  = kapanmis and not barbwire and swBarUst >= bar_index - k1Pencere and ayiDonus and kaliteAyi >= asgariKalite and lagAsagiBar >= swBarUst and atr > 0 and not k1Boga
+
+// K2 · ikinci giriş: Brooks indikatörünün süzgeçleri (göreli rejim hazır ve
+// BANT değil, barbwire yok, always-in yönünde, yön süzgeci izin veriyor) +
+// SMC (yapı aynı yönde, discount/premium) + Laguerre (son k2LagPencere+1 bar).
+k2Boga = kapanmis and not (k1Boga or k1Ayi) and aiLong and not na(hEtiket) and hEtiket == "H2" and rejimHazir and rejim != "BANT" and not barbwire and not yalnizSat and trend == 1 and not na(konum) and konum < 50 and lagYukariBar >= bar_index - k2LagPencere
+k2Ayi  = kapanmis and not (k1Boga or k1Ayi) and aiShort and not na(lEtiket) and lEtiket == "L2" and rejimHazir and rejim != "BANT" and not barbwire and not yalnizAl and trend == -1 and not na(konum) and konum > 50 and lagAsagiBar >= bar_index - k2LagPencere
+
+kurYon = k1Boga or k2Boga ? 1 : k1Ayi or k2Ayi ? -1 : 0
+kurAd  = k1Boga or k1Ayi ? "K1" : k2Boga or k2Ayi ? "K2" : ""
+float kurGiris = na
+float kurStop  = na
+if kurYon > 0
+    kurGiris := high + tick
+    kurStop  := kurAd == "K1" ? f_uc(swBarAlt, true) - tamponAtr * atr : low - tick
+else if kurYon < 0
+    kurGiris := low - tick
+    kurStop  := kurAd == "K1" ? f_uc(swBarUst, false) + tamponAtr * atr : high + tick
+kurRisk = math.abs(kurGiris - kurStop)
+kurDol  = kurYon != 0 ? f_dol(kurYon) : na
+
+var int sonKurBar = -1000
+var string sonKurAd = ""
+var int sonKurYon = 0
+var float sonGiris = na
+var float sonStop = na
+var float sonDol = na
+if kurYon != 0
+    sonKurBar := bar_index
+    sonKurAd := kurAd
+    sonKurYon := kurYon
+    sonGiris := kurGiris
+    sonStop := kurStop
+    sonDol := kurDol
+
+// ─────────────────────────────────────────────────────────────────────────
+//  ÖLÇÜLEN — Aktarılacak Projeler/Sentez/backtest.py (ön kayıt e478ad79a).
+//  Duman bu bloğu site/src/data/sentez_backtest.json ile karşılaştırır; elle
+//  değiştirilmez. Net ortalama R, işlem başına bir medyan makas düşülmüş;
+//  öğrenme 2018–2022, sınama 2023–2026, geliştirme evreni.
+// ─────────────────────────────────────────────────────────────────────────
+// OLCULEN_BASLA
+k1R1 = "−0,09 / −0,10"
+k1R2 = "−0,09 / −0,08"
+hukumK1 = "kenar yok"
+k2R1 = "−0,26 / −0,31"
+k2R2 = "−0,38 / −0,45"
+hukumK2 = "ölçülmedi"
+// OLCULEN_BIT
+
+// ─────────────────────────────────────────────────────────────────────────
+//  Çizimler
+// ─────────────────────────────────────────────────────────────────────────
+plotshape(havuzGoster and kapanmis and sweepAlt, "Süpürme (alt havuz)", shape.xcross, location.belowbar, cYesil, size = size.tiny)
+plotshape(havuzGoster and kapanmis and sweepUst, "Süpürme (üst havuz)", shape.xcross, location.abovebar, cClaret, size = size.tiny)
+plotshape(aiGoster and kapanmis and aiDondu and aiLong, "Always-in LONG", shape.triangleup, location.belowbar, cMavi, size = size.tiny)
+plotshape(aiGoster and kapanmis and aiDondu and aiShort, "Always-in SHORT", shape.triangledown, location.abovebar, cClaret, size = size.tiny)
+plot(aralikGoster ? eq : na, "EQ", color.new(cGri, 40), 1, plot.style_linebr)
+plot(havuzGoster and havuzAktif ? pdh : na, "Önceki gün tepe", color.new(cGri, 50), 1, plot.style_linebr)
+plot(havuzGoster and havuzAktif ? pdl : na, "Önceki gün dip", color.new(cGri, 50), 1, plot.style_linebr)
+plot(havuzGoster and havuzAktif ? pwh : na, "Önceki hafta tepe", color.new(cAltin, 50), 1, plot.style_linebr)
+plot(havuzGoster and havuzAktif ? pwl : na, "Önceki hafta dip", color.new(cAltin, 50), 1, plot.style_linebr)
+
+h2Bu = aiLong and not na(hEtiket) and hEtiket == "H2"
+l2Bu = aiShort and not na(lEtiket) and lEtiket == "L2"
+if sayimGoster and kapanmis and (h2Bu or l2Bu)
+    label.new(bar_index, h2Bu ? low : high, h2Bu ? "H2" : "L2", style = h2Bu ? label.style_label_up : label.style_label_down, color = color.new(cMavi, 70), textcolor = cMurekkep, size = size.tiny)
+
+if kurulumGoster and kurYon != 0
+    metin = kurAd + (kurYon > 0 ? " ▲" : " ▼")
+    ipucu = kurAd == "K1" ? "K1 · süpürme dönüşü: " + (kurYon > 0 ? swAdAlt : swAdUst) + " süpürüldü, kalite " + str.tostring(kurYon > 0 ? kaliteBoga : kaliteAyi) + " dönüş barı, Laguerre RSI geri döndü." : "K2 · ikinci giriş: " + (kurYon > 0 ? "H2, always-in LONG, yükselen yapı, discount" : "L2, always-in SHORT, düşen yapı, premium") + ", Laguerre RSI geri döndü."
+    ipucu := ipucu + "\nGiriş " + str.tostring(kurGiris, format.mintick) + " (stop emri, yalnız sonraki bar) · stop " + str.tostring(kurStop, format.mintick) + " · 1R " + str.tostring(kurGiris + kurYon * kurRisk, format.mintick) + (na(kurDol) ? "" : " · DOL " + str.tostring(kurDol, format.mintick))
+    label.new(bar_index, kurYon > 0 ? low : high, metin, style = kurYon > 0 ? label.style_label_up : label.style_label_down, color = kurYon > 0 ? cYesil : cClaret, textcolor = color.white, size = size.small, tooltip = ipucu)
+
+var line lGiris = na
+var line lStop = na
+var line l1R = na
+var line l2R = na
+var line lDol = na
+if seviyeGoster and cizimBari and sonKurYon != 0 and bar_index - sonKurBar <= 100
+    line.delete(lGiris)
+    line.delete(lStop)
+    line.delete(l1R)
+    line.delete(l2R)
+    line.delete(lDol)
+    r = math.abs(sonGiris - sonStop)
+    x2 = bar_index + 10
+    lGiris := line.new(sonKurBar, sonGiris, x2, sonGiris, color = cMurekkep, width = 1)
+    lStop  := line.new(sonKurBar, sonStop, x2, sonStop, color = cClaret, style = line.style_dashed)
+    l1R    := line.new(sonKurBar, sonGiris + sonKurYon * r, x2, sonGiris + sonKurYon * r, color = cYesil, style = line.style_dotted)
+    l2R    := line.new(sonKurBar, sonGiris + 2 * sonKurYon * r, x2, sonGiris + 2 * sonKurYon * r, color = cYesil)
+    if not na(sonDol)
+        lDol := line.new(sonKurBar, sonDol, x2, sonDol, color = cAltin, style = line.style_dashed)
+
+// ─────────────────────────────────────────────────────────────────────────
+//  Durum kutusu — okuma sırası: ① rejim → ② kontrol → ③ yapı ve bölge →
+//  ④ likidite → ⑤ zamanlama → ⑥ kurulum
+// ─────────────────────────────────────────────────────────────────────────
+yer = kutuYeri == "Sağ üst" ? position.top_right : kutuYeri == "Sağ alt" ? position.bottom_right : kutuYeri == "Sol üst" ? position.top_left : position.bottom_left
+var table kutu = table.new(yer, 2, 9, bgcolor = color.new(cZemin, 8), border_color = color.new(cGri, 60), border_width = 1)
+f_satir(int r, string sol, string sag, color renk) =>
+    table.cell(kutu, 0, r, sol, text_color = cGri, text_size = size.small, text_halign = text.align_left)
+    table.cell(kutu, 1, r, sag, text_color = renk, text_size = size.small, text_halign = text.align_left)
+
+if cizimBari and kutuKip != "Kapalı"
+    f_satir(0, "① Rejim", rejim == "—" ? "tarihçe dolmadı" : rejim + " · " + str.tostring(bantSay) + "/5" + (barbwire ? " · barbwire" : ""), rejim == "BANT" ? cAltin : cMurekkep)
+    f_satir(1, "② Always-in", aiLong ? "LONG" : aiShort ? "SHORT" : "—", aiLong ? cMavi : aiShort ? cClaret : cGri)
+    f_satir(2, "③ Yapı · bölge", (trend > 0 ? "yükselen" : trend < 0 ? "düşen" : "—") + (na(konum) ? "" : " · " + (konum < 50 ? "discount " : "premium ") + "%" + f_sayi(konum, "#")), trend > 0 ? cMavi : trend < 0 ? cClaret : cGri)
+    f_satir(3, "④ Son süpürme", swBarAlt > swBarUst ? swAdAlt + " (alt) · " + str.tostring(bar_index - swBarAlt) + " bar önce" : swBarUst > 0 ? swAdUst + " (üst) · " + str.tostring(bar_index - swBarUst) + " bar önce" : "—", cMurekkep)
+    f_satir(4, "⑤ Laguerre RSI", f_sayi(lrsi, "0.00") + (lrsi <= lagAlt ? " · alt bölgede" : lrsi >= lagUst ? " · üst bölgede" : ""), lrsi <= lagAlt ? cYesil : lrsi >= lagUst ? cClaret : cMurekkep)
+    f_satir(5, "⑥ Kurulum", sonKurYon == 0 ? "—" : sonKurAd + (sonKurYon > 0 ? " alış" : " satış") + " · " + str.tostring(bar_index - sonKurBar) + " bar önce", sonKurYon > 0 ? cYesil : sonKurYon < 0 ? cClaret : cGri)
+    if kutuKip == "Tam"
+        f_satir(6, "K1 ölçülen", hukumK1 + " · 1R " + k1R1 + " · 2R " + k1R2, cMurekkep)
+        f_satir(7, "K2 ölçülen", hukumK2 + " · 1R " + k2R1 + " · 2R " + k2R2, cMurekkep)
+        f_satir(8, "", "net R, maliyet sonrası · ttotrading.com", cGri)
+
+// ─────────────────────────────────────────────────────────────────────────
+//  Alarmlar — yalnız kapanmış bar
+// ─────────────────────────────────────────────────────────────────────────
+alertcondition(barstate.isconfirmed and k1Boga, "K1 alış", "TTO Sentez: K1 süpürme dönüşü (alış) — emir sonraki bar için")
+alertcondition(barstate.isconfirmed and k1Ayi, "K1 satış", "TTO Sentez: K1 süpürme dönüşü (satış) — emir sonraki bar için")
+alertcondition(barstate.isconfirmed and k2Boga, "K2 alış", "TTO Sentez: K2 ikinci giriş (alış) — emir sonraki bar için")
+alertcondition(barstate.isconfirmed and k2Ayi, "K2 satış", "TTO Sentez: K2 ikinci giriş (satış) — emir sonraki bar için")
